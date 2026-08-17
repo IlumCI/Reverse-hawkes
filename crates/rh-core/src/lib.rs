@@ -1,0 +1,42 @@
+//! Core Hawkes machinery for buy-side cascade detection.
+//!
+//! The model throughout is the univariate exponential-kernel Hawkes process
+//!
+//! ```text
+//! lambda(t) = mu + n*beta * sum_{t_i < t} exp(-beta * (t - t_i))
+//! ```
+//!
+//! parameterised by the branching ratio `n` rather than the kernel amplitude,
+//! because `n` is the quantity cascade detection actually reads.
+//!
+//! # Interpreting `n`
+//!
+//! For a stationary process with constant background intensity, `n` equals the
+//! fraction of events that were triggered endogenously rather than arriving
+//! from outside the system. `n -> 1` is the critical point, where activity
+//! becomes self-sustaining without external input.
+//!
+//! Two caveats govern how this crate should be used, both of them load-bearing
+//! rather than academic:
+//!
+//! - **Absolute values of `n` are model-dependent.** Estimates under
+//!   exponential and power-law kernels disagree substantially in the
+//!   literature, so downstream detection should key on deviation from a
+//!   symbol's own baseline rather than on an absolute threshold.
+//! - **Non-stationarity inflates `n`.** Calibrating on a Poisson process whose
+//!   rate shifts between regimes yields an apparent branching ratio near 1
+//!   when the true value is 0. Since a cascade is itself an activity ramp,
+//!   this is the dominant false-positive mode for this project, and any
+//!   detection must be checked against the regime-shift null before it is
+//!   believed.
+
+pub mod likelihood;
+pub mod mle;
+pub mod optimize;
+pub mod params;
+pub mod simulate;
+
+pub use likelihood::{compensator_at_events, log_likelihood, log_likelihood_and_grad};
+pub use mle::{fit, FitConfig, FitError, FitResult};
+pub use params::{ExpParams, N_MAX};
+pub use simulate::{simulate, simulate_poisson, simulate_regime_shift_poisson, thin};

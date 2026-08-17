@@ -1,0 +1,19 @@
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Market data cache: IEX HIST pcaps are streamed and discarded, parsed event
+# streams land here as Parquet. Never committed.
+/data/
+*.parquet
+*.pcap
+*.pcap.gz
+
+# Python research layer
+__pycache__/
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
+
+# Study outputs
+/results/
