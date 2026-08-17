@@ -1,6 +1,5 @@
 /target
 **/*.rs.bk
-Cargo.lock
 
 # Market data cache: IEX HIST pcaps are streamed and discarded, parsed event
 # streams land here as Parquet. Never committed.

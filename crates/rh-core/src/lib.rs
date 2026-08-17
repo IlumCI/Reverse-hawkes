@@ -38,6 +38,7 @@ pub mod optimize;
 pub mod params;
 pub mod signed;
 pub mod simulate;
+pub mod validate;
 
 pub use multivariate::{
     fit_mv, simulate_mv, MvEvents, MvFitConfig, MvFitError, MvFitResult, MvParams, MvSpec,
@@ -54,3 +55,4 @@ pub use likelihood::{compensator_at_events, log_likelihood, log_likelihood_and_g
 pub use mle::{fit, FitConfig, FitError, FitResult};
 pub use params::{ExpParams, N_MAX};
 pub use simulate::{simulate, simulate_poisson, simulate_regime_shift_poisson, thin};
+pub use validate::{validate_events, validate_window, EventError};

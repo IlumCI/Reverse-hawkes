@@ -69,7 +69,11 @@ pub fn rescaled_residuals(events: &[f64], params: &ExpParams) -> Vec<f64> {
 pub fn ks_uniform(samples: &[f64]) -> KsTest {
     let n = samples.len();
     if n == 0 {
-        return KsTest { statistic: 0.0, p_value: 1.0, n_samples: 0 };
+        return KsTest {
+            statistic: 0.0,
+            p_value: 1.0,
+            n_samples: 0,
+        };
     }
 
     let mut sorted: Vec<f64> = samples.to_vec();
@@ -83,7 +87,11 @@ pub fn ks_uniform(samples: &[f64]) -> KsTest {
         d = d.max(upper).max(lower);
     }
 
-    KsTest { statistic: d, p_value: kolmogorov_p_value(d, nf), n_samples: n }
+    KsTest {
+        statistic: d,
+        p_value: kolmogorov_p_value(d, nf),
+        n_samples: n,
+    }
 }
 
 /// Asymptotic significance of the KS statistic, using the standard
@@ -128,7 +136,11 @@ pub fn goodness_of_fit(events: &[f64], params: &ExpParams) -> GoodnessOfFit {
     let mean = residuals.iter().sum::<f64>() / n;
     let variance = residuals.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / n;
 
-    GoodnessOfFit { ks, residual_mean: mean, residual_variance: variance }
+    GoodnessOfFit {
+        ks,
+        residual_mean: mean,
+        residual_variance: variance,
+    }
 }
 
 /// Outcome of the cheap moment-based branching-ratio estimate.
@@ -185,9 +197,17 @@ pub fn moment_branching_ratio(
 
     // FF = 1/(1-n)^2  =>  n = 1 - 1/sqrt(FF). FF < 1 means underdispersion,
     // which no Hawkes process produces, so clamp to zero.
-    let n_hat = if fano <= 1.0 { 0.0 } else { 1.0 - 1.0 / fano.sqrt() };
+    let n_hat = if fano <= 1.0 {
+        0.0
+    } else {
+        1.0 - 1.0 / fano.sqrt()
+    };
 
-    Some(MomentEstimate { n_hat: n_hat.clamp(0.0, 0.999), fano_factor: fano, n_bins })
+    Some(MomentEstimate {
+        n_hat: n_hat.clamp(0.0, 0.999),
+        fano_factor: fano,
+        n_bins,
+    })
 }
 
 #[cfg(test)]
@@ -239,7 +259,11 @@ mod tests {
         let n = 1000;
         let samples: Vec<f64> = (0..n).map(|i| (i as f64 + 0.5) / n as f64).collect();
         let ks = ks_uniform(&samples);
-        assert!(!ks.rejects_at(0.05), "uniform sample rejected, p = {}", ks.p_value);
+        assert!(
+            !ks.rejects_at(0.05),
+            "uniform sample rejected, p = {}",
+            ks.p_value
+        );
     }
 
     #[test]
@@ -248,7 +272,11 @@ mod tests {
         let n = 1000;
         let samples: Vec<f64> = (0..n).map(|i| 0.5 * (i as f64 + 0.5) / n as f64).collect();
         let ks = ks_uniform(&samples);
-        assert!(ks.rejects_at(0.01), "non-uniform sample accepted, p = {}", ks.p_value);
+        assert!(
+            ks.rejects_at(0.01),
+            "non-uniform sample accepted, p = {}",
+            ks.p_value
+        );
     }
 
     #[test]
@@ -271,7 +299,11 @@ mod tests {
     fn moment_estimator_is_near_zero_for_poisson() {
         let events = simulate_poisson(5.0, 100_000.0, 23);
         let est = moment_branching_ratio(&events, 100_000.0, 20.0).expect("enough bins");
-        assert!(est.n_hat < 0.1, "Poisson gave moment estimate {}", est.n_hat);
+        assert!(
+            est.n_hat < 0.1,
+            "Poisson gave moment estimate {}",
+            est.n_hat
+        );
     }
 
     /// The documented failure mode, asserted rather than assumed: a pure

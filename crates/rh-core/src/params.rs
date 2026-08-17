@@ -76,11 +76,7 @@ impl ExpParams {
     /// construction through this reparameterisation, which lets us use an
     /// unconstrained quasi-Newton method instead of a bounded solver.
     pub fn to_unconstrained(self) -> [f64; 3] {
-        [
-            self.mu.ln(),
-            logit(self.n / N_MAX),
-            self.beta.ln(),
-        ]
+        [self.mu.ln(), logit(self.n / N_MAX), self.beta.ln()]
     }
 
     /// Inverse of [`ExpParams::to_unconstrained`].
@@ -143,7 +139,9 @@ mod tests {
     fn stationary_intensity_matches_closed_form() {
         let p = ExpParams::new(1.0, 0.5, 3.0);
         assert!((p.stationary_intensity().unwrap() - 2.0).abs() < 1e-12);
-        assert!(ExpParams::new(1.0, 1.5, 3.0).stationary_intensity().is_none());
+        assert!(ExpParams::new(1.0, 1.5, 3.0)
+            .stationary_intensity()
+            .is_none());
     }
 
     #[test]

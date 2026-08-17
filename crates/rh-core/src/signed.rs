@@ -80,7 +80,7 @@ impl SignedLayout {
     }
 
     pub fn sign_of(&self, dim: usize) -> Sign {
-        if dim % 2 == 0 {
+        if dim.is_multiple_of(2) {
             Sign::Buy
         } else {
             Sign::Sell
@@ -172,11 +172,7 @@ pub fn discover_spec(layout: &SignedLayout, granularity: DecayGranularity) -> Mv
 ///
 /// The cheap topology for **extending** to larger groups once a leader has
 /// been established by discovery.
-pub fn star_spec(
-    layout: &SignedLayout,
-    leader: usize,
-    granularity: DecayGranularity,
-) -> MvSpec {
+pub fn star_spec(layout: &SignedLayout, leader: usize, granularity: DecayGranularity) -> MvSpec {
     assert!(leader < layout.n_assets, "leader index out of range");
     let mut links: Vec<(usize, usize)> = Vec::new();
     for asset in 0..layout.n_assets {
@@ -368,11 +364,17 @@ mod tests {
         let layout = SignedLayout::new(3);
         let spec = star_spec(&layout, 0, DecayGranularity::Shared);
         // Leader influences followers.
-        assert!(spec.links.contains(&(layout.dim(1, Sign::Buy), layout.dim(0, Sign::Buy))));
+        assert!(spec
+            .links
+            .contains(&(layout.dim(1, Sign::Buy), layout.dim(0, Sign::Buy))));
         // Followers do not influence the leader.
-        assert!(!spec.links.contains(&(layout.dim(0, Sign::Buy), layout.dim(1, Sign::Buy))));
+        assert!(!spec
+            .links
+            .contains(&(layout.dim(0, Sign::Buy), layout.dim(1, Sign::Buy))));
         // Followers do not influence each other.
-        assert!(!spec.links.contains(&(layout.dim(2, Sign::Buy), layout.dim(1, Sign::Buy))));
+        assert!(!spec
+            .links
+            .contains(&(layout.dim(2, Sign::Buy), layout.dim(1, Sign::Buy))));
     }
 
     #[test]
@@ -385,8 +387,14 @@ mod tests {
             for asset in 0..2 {
                 let b = layout.dim(asset, Sign::Buy);
                 let s = layout.dim(asset, Sign::Sell);
-                assert!(spec.links.contains(&(b, s)), "missing buy<-sell on asset {asset}");
-                assert!(spec.links.contains(&(s, b)), "missing sell<-buy on asset {asset}");
+                assert!(
+                    spec.links.contains(&(b, s)),
+                    "missing buy<-sell on asset {asset}"
+                );
+                assert!(
+                    spec.links.contains(&(s, b)),
+                    "missing sell<-buy on asset {asset}"
+                );
             }
         }
     }
@@ -471,7 +479,11 @@ mod tests {
 
         let t_max = 20_000.0;
         let events = simulate_mv(&truth, &spec, t_max, 4242);
-        assert!(events.len() > 50_000, "need a large sample, got {}", events.len());
+        assert!(
+            events.len() > 50_000,
+            "need a large sample, got {}",
+            events.len()
+        );
 
         let res = fit_mv(&events, t_max, &spec, &MvFitConfig::default()).expect("fit succeeds");
         let q = quadrants(&layout, &spec, &res.params, leader, follower);

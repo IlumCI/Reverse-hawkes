@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fail the build on any warning rather than letting them accumulate.
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      # Tests run in release because the estimator tests calibrate on
+      # simulated streams of tens of thousands of events; in debug they take
+      # minutes rather than seconds.
+      - name: Tests
+        run: cargo test --release --all-features
+
+      # Benchmarks are compiled but not run: they exist to budget the sweep on
+      # the target hardware, and CI runner timings would not be comparable.
+      - name: Build benchmarks
+        run: cargo bench --no-run

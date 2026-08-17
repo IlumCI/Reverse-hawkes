@@ -38,11 +38,7 @@ pub fn log_likelihood(events: &[f64], t_max: f64, params: &ExpParams) -> f64 {
 /// in natural (constrained) coordinates.
 ///
 /// Both are produced by the same single pass over the event stream.
-pub fn log_likelihood_and_grad(
-    events: &[f64],
-    t_max: f64,
-    params: &ExpParams,
-) -> (f64, [f64; 3]) {
+pub fn log_likelihood_and_grad(events: &[f64], t_max: f64, params: &ExpParams) -> (f64, [f64; 3]) {
     let ExpParams { mu, n, beta } = *params;
 
     if events.is_empty() {
@@ -132,13 +128,14 @@ pub fn compensator_at_events(events: &[f64], params: &ExpParams) -> Vec<f64> {
     let ExpParams { mu, n, beta } = *params;
     let mut out = Vec::with_capacity(events.len());
     let mut r = 0.0_f64;
+    let mut previous: Option<f64> = None;
 
-    for i in 0..events.len() {
-        if i > 0 {
-            let dt = events[i] - events[i - 1];
-            r = (-beta * dt).exp() * (1.0 + r);
+    for (i, &t) in events.iter().enumerate() {
+        if let Some(prev) = previous {
+            r = (-beta * (t - prev)).exp() * (1.0 + r);
         }
-        out.push(mu * events[i] + n * (i as f64 - r));
+        out.push(mu * t + n * (i as f64 - r));
+        previous = Some(t);
     }
 
     out
@@ -190,12 +187,11 @@ mod tests {
             log_likelihood(&events, t_max, &q)
         };
 
-        for i in 0..3 {
+        for (i, &analytic) in grad.iter().enumerate() {
             let numeric = (bump(i, h) - bump(i, -h)) / (2.0 * h);
             assert!(
-                (numeric - grad[i]).abs() < 1e-4 * numeric.abs().max(1.0),
-                "component {i}: analytic {} vs numeric {numeric}",
-                grad[i]
+                (numeric - analytic).abs() < 1e-4 * numeric.abs().max(1.0),
+                "component {i}: analytic {analytic} vs numeric {numeric}"
             );
         }
     }
@@ -225,7 +221,10 @@ mod tests {
         let events = sample_events();
         let p = ExpParams::new(1.0, 0.5, 2.0);
         let comp = compensator_at_events(&events, &p);
-        assert!(comp.windows(2).all(|w| w[1] >= w[0]), "compensator must be non-decreasing");
+        assert!(
+            comp.windows(2).all(|w| w[1] >= w[0]),
+            "compensator must be non-decreasing"
+        );
 
         // Direct O(N^2) evaluation of Lambda(t_k) for a few indices.
         for &k in &[0usize, 5, 17] {

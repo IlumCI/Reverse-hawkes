@@ -80,7 +80,10 @@ fn main() {
                 // Relax the event floor: at aggressive thinning the surviving
                 // sample is legitimately small, and refusing to fit would hide
                 // exactly the degradation we are trying to measure.
-                let cfg = FitConfig { min_events: 50, ..FitConfig::default() };
+                let cfg = FitConfig {
+                    min_events: 50,
+                    ..FitConfig::default()
+                };
                 if let Ok(res) = fit(&observed, T_MAX, &cfg) {
                     n_hats.push(res.params.n);
                     beta_hats.push(res.params.beta);
@@ -147,7 +150,10 @@ fn print_summary(rows: &[Row]) {
         }
         let (m, _) = mean_sd(&ratios);
         let bar = "#".repeat((m * 40.0).round().clamp(0.0, 60.0) as usize);
-        println!("  keep {keep:>6.3}  retained {m:>6.1}%  {bar}", m = m * 100.0);
+        println!(
+            "  keep {keep:>6.3}  retained {m:>6.1}%  {bar}",
+            m = m * 100.0
+        );
     }
     println!();
 }
@@ -177,8 +183,15 @@ fn demonstrate_relative_signal_survival() {
                 let mu = TARGET_RATE * (1.0 - n_true);
                 let truth = ExpParams::new(mu, n_true, BETA);
                 let full = simulate(&truth, T_MAX, 7000 + seed);
-                let observed = if keep >= 1.0 { full } else { thin(&full, keep, 9000 + seed) };
-                let cfg = FitConfig { min_events: 50, ..FitConfig::default() };
+                let observed = if keep >= 1.0 {
+                    full
+                } else {
+                    thin(&full, keep, 9000 + seed)
+                };
+                let cfg = FitConfig {
+                    min_events: 50,
+                    ..FitConfig::default()
+                };
                 if let Ok(res) = fit(&observed, T_MAX, &cfg) {
                     sink.push(res.params.n);
                 }

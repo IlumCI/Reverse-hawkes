@@ -16,6 +16,7 @@
 use crate::likelihood::log_likelihood_and_grad;
 use crate::optimize::{minimize, BfgsConfig, BfgsOutcome};
 use crate::params::ExpParams;
+use crate::validate::{validate_events, EventError};
 
 /// Configuration for a calibration run.
 #[derive(Debug, Clone)]
@@ -73,17 +74,18 @@ pub struct FitResult {
 pub enum FitError {
     #[error("too few events: {got} < {required}")]
     TooFewEvents { got: usize, required: usize },
-    #[error("observation window must be positive, got {0}")]
-    InvalidWindow(f64),
+    #[error(transparent)]
+    InvalidEvents(#[from] EventError),
     #[error("all {0} optimiser starts failed to produce a finite optimum")]
     AllStartsFailed(usize),
 }
 
 /// Calibrate `(mu, n, beta)` on `events` observed over `[0, t_max]`.
 pub fn fit(events: &[f64], t_max: f64, cfg: &FitConfig) -> Result<FitResult, FitError> {
-    if t_max <= 0.0 || !t_max.is_finite() {
-        return Err(FitError::InvalidWindow(t_max));
-    }
+    // Structural validation first. An event outside the window makes the
+    // compensator's elapsed time negative and yields a confident, meaningless
+    // fit rather than an error; see `crate::validate`.
+    validate_events(events, t_max)?;
     if events.len() < cfg.min_events {
         return Err(FitError::TooFewEvents {
             got: events.len(),
@@ -247,7 +249,13 @@ mod tests {
     fn rejects_windows_below_the_event_floor() {
         let events = vec![0.1, 0.2, 0.3];
         let err = fit(&events, 1.0, &FitConfig::default()).unwrap_err();
-        assert_eq!(err, FitError::TooFewEvents { got: 3, required: 100 });
+        assert_eq!(
+            err,
+            FitError::TooFewEvents {
+                got: 3,
+                required: 100
+            }
+        );
     }
 
     #[test]
@@ -255,7 +263,66 @@ mod tests {
         let events: Vec<f64> = (0..200).map(|i| i as f64 * 0.01).collect();
         assert!(matches!(
             fit(&events, 0.0, &FitConfig::default()),
-            Err(FitError::InvalidWindow(_))
+            Err(FitError::InvalidEvents(EventError::InvalidWindow(_)))
         ));
+    }
+
+    /// Regression test for a bug that returned confident, meaningless
+    /// parameters. Fitting a 211-event stream against a window half its
+    /// length previously reported n = 0.80 and beta = 8.44 with no error,
+    /// against true values of n = 0.5 and beta = 2.0.
+    #[test]
+    fn rejects_events_beyond_the_window_instead_of_fitting_garbage() {
+        let truth = ExpParams::new(1.0, 0.5, 2.0);
+        let events = simulate(&truth, 100.0, 1);
+        assert!(events.len() > 100, "need enough events to clear the floor");
+        assert!(matches!(
+            fit(&events, 50.0, &FitConfig::default()),
+            Err(FitError::InvalidEvents(EventError::OutsideWindow { .. }))
+        ));
+    }
+
+    /// Unsorted input turns the kernel's decay term into a growth term. It
+    /// previously fitted without complaint.
+    #[test]
+    fn rejects_unsorted_events_instead_of_fitting_garbage() {
+        let truth = ExpParams::new(1.0, 0.5, 2.0);
+        let mut events = simulate(&truth, 100.0, 1);
+        events.swap(10, 200);
+        assert!(matches!(
+            fit(&events, 100.0, &FitConfig::default()),
+            Err(FitError::InvalidEvents(EventError::Unsorted { .. }))
+        ));
+    }
+
+    /// A non-finite timestamp previously surfaced only as "all optimiser
+    /// starts failed", which points at the solver rather than the data.
+    #[test]
+    fn reports_non_finite_timestamps_precisely() {
+        let truth = ExpParams::new(1.0, 0.5, 2.0);
+        let mut events = simulate(&truth, 100.0, 1);
+        events[5] = f64::NAN;
+        assert!(matches!(
+            fit(&events, 100.0, &FitConfig::default()),
+            Err(FitError::InvalidEvents(EventError::NotFinite {
+                index: 5,
+                ..
+            }))
+        ));
+    }
+
+    /// Bundled exchange timestamps are legitimate input and must still fit.
+    #[test]
+    fn tolerates_repeated_timestamps() {
+        let truth = ExpParams::new(1.0, 0.5, 2.0);
+        let mut events = simulate(&truth, 2_000.0, 9);
+        // Collapse every pair onto a shared timestamp, emulating packet
+        // bundling by an exchange feed.
+        for i in (1..events.len()).step_by(2) {
+            events[i] = events[i - 1];
+        }
+        let res = fit(&events, 2_000.0, &FitConfig::default())
+            .expect("bundled timestamps must remain fittable");
+        assert!(res.params.n.is_finite() && res.params.n >= 0.0);
     }
 }

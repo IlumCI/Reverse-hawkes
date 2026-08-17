@@ -31,7 +31,10 @@ pub fn simulate(params: &ExpParams, t_max: f64, seed: u64) -> Vec<f64> {
 /// As [`simulate`], but driven by a caller-supplied RNG so that many
 /// realisations can share one stream.
 pub fn simulate_with<R: Rng + ?Sized>(params: &ExpParams, t_max: f64, rng: &mut R) -> Vec<f64> {
-    assert!(params.is_finite_and_valid(), "invalid parameters: {params:?}");
+    assert!(
+        params.is_finite_and_valid(),
+        "invalid parameters: {params:?}"
+    );
     assert!(t_max > 0.0, "t_max must be positive");
 
     let mut events: Vec<f64> = Vec::new();
@@ -146,7 +149,7 @@ mod tests {
         let ev = simulate(&p, 500.0, 42);
         assert!(!ev.is_empty());
         assert!(ev.windows(2).all(|w| w[0] <= w[1]));
-        assert!(ev.iter().all(|&t| t >= 0.0 && t <= 500.0));
+        assert!(ev.iter().all(|&t| (0.0..=500.0).contains(&t)));
     }
 
     #[test]
@@ -204,7 +207,13 @@ mod tests {
         let ev = simulate_regime_shift_poisson(&segments, 5);
         let first = ev.iter().filter(|&&t| t < 1000.0).count() as f64;
         let second = ev.iter().filter(|&&t| t >= 1000.0).count() as f64;
-        assert!((first / 1000.0 - 1.0).abs() < 0.15, "low-rate segment {first}");
-        assert!((second / 1000.0 - 20.0).abs() < 1.0, "high-rate segment {second}");
+        assert!(
+            (first / 1000.0 - 1.0).abs() < 0.15,
+            "low-rate segment {first}"
+        );
+        assert!(
+            (second / 1000.0 - 20.0).abs() < 1.0,
+            "high-rate segment {second}"
+        );
     }
 }

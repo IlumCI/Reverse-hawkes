@@ -101,12 +101,22 @@ where
     let mut iterations = 0;
 
     if !f.is_finite() {
-        return BfgsOutcome { x, value: f, iterations, converged: false };
+        return BfgsOutcome {
+            x,
+            value: f,
+            iterations,
+            converged: false,
+        };
     }
 
     for _ in 0..cfg.max_iterations {
         if inf_norm(&g) < cfg.gradient_tolerance {
-            return BfgsOutcome { x, value: f, iterations, converged: true };
+            return BfgsOutcome {
+                x,
+                value: f,
+                iterations,
+                converged: true,
+            };
         }
 
         // Quasi-Newton direction: dir = -H g.
@@ -117,12 +127,17 @@ where
         // to steepest descent rather than stalling.
         if !slope.is_finite() || slope >= 0.0 {
             ws.reset_h_to_identity();
-            for i in 0..d {
-                ws.dir[i] = -g[i];
+            for (slot, gi) in ws.dir.iter_mut().zip(&g) {
+                *slot = -gi;
             }
             slope = dot(&g, &ws.dir);
             if slope >= 0.0 {
-                return BfgsOutcome { x, value: f, iterations, converged: false };
+                return BfgsOutcome {
+                    x,
+                    value: f,
+                    iterations,
+                    converged: false,
+                };
             }
         }
 
@@ -132,8 +147,8 @@ where
         let mut f_new = f;
 
         for _ in 0..cfg.max_line_search_halvings {
-            for i in 0..d {
-                ws.candidate[i] = x[i] + step * ws.dir[i];
+            for ((cand, xi), di) in ws.candidate.iter_mut().zip(&x).zip(&ws.dir) {
+                *cand = xi + step * di;
             }
             let fc = objective(&ws.candidate, &mut g_new);
             if fc.is_finite() && fc <= f + cfg.armijo_c1 * step * slope {
@@ -145,7 +160,12 @@ where
         }
 
         if !moved {
-            return BfgsOutcome { x, value: f, iterations, converged: false };
+            return BfgsOutcome {
+                x,
+                value: f,
+                iterations,
+                converged: false,
+            };
         }
 
         iterations += 1;
@@ -162,7 +182,12 @@ where
         g.copy_from_slice(&g_new);
 
         if converged_on_step {
-            return BfgsOutcome { x, value: f, iterations, converged: true };
+            return BfgsOutcome {
+                x,
+                value: f,
+                iterations,
+                converged: true,
+            };
         }
 
         // BFGS update, skipped when the curvature condition fails, which would
@@ -173,7 +198,12 @@ where
         }
     }
 
-    BfgsOutcome { x, value: f, iterations, converged: false }
+    BfgsOutcome {
+        x,
+        value: f,
+        iterations,
+        converged: false,
+    }
 }
 
 /// `H <- (I - rho s y^T) H (I - rho y s^T) + rho s s^T`
@@ -262,9 +292,16 @@ mod tests {
             g[2] = 2.0 * x[2];
             a * a + 100.0 * b * b + x[2] * x[2]
         };
-        let cfg = BfgsConfig { max_iterations: 5000, ..Default::default() };
+        let cfg = BfgsConfig {
+            max_iterations: 5000,
+            ..Default::default()
+        };
         let out = minimize(objective, &[-1.2, 1.0, 0.5], &cfg);
-        assert!(out.value < 1e-8, "did not descend the valley: {}", out.value);
+        assert!(
+            out.value < 1e-8,
+            "did not descend the valley: {}",
+            out.value
+        );
         assert!((out.x[0] - 1.0).abs() < 1e-3);
     }
 
@@ -303,8 +340,8 @@ mod tests {
         };
         let out = minimize(objective, &vec![0.0; d], &BfgsConfig::default());
         assert!(out.converged, "should converge in {d} dimensions");
-        for i in 0..d {
-            assert!((out.x[i] - target[i]).abs() < 1e-5, "component {i}");
+        for (i, (got, want)) in out.x.iter().zip(&target).enumerate() {
+            assert!((got - want).abs() < 1e-5, "component {i}");
         }
     }
 }

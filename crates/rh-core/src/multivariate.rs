@@ -47,6 +47,7 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::optimize::{minimize, BfgsConfig};
 use crate::params::N_MAX;
+use crate::validate::{validate_events, EventError};
 
 /// Floor on the conditional intensity before taking a logarithm, matching the
 /// univariate model. Without it the optimiser can drive a single event's
@@ -66,12 +67,102 @@ pub struct MvSpec {
     /// Decay class of each link; parallel to `links`.
     pub beta_class: Vec<usize>,
     pub n_beta_classes: usize,
+    /// Derived lookup tables for the likelihood hot loop. Private, which also
+    /// forces construction through the builders so it can never go stale.
+    index: MvIndex,
+}
+
+/// Precomputed structure for the likelihood inner loop.
+///
+/// The naive formulation scans every link for every event and decays every
+/// `(class, source)` combination, but most combinations are never referenced:
+/// a decay class used by a single cross link needs exactly one source tracked,
+/// not `d`. Materialising only the pairs that actually occur turns the
+/// per-event cost from `O(n_classes * d + n_links)` into
+/// `O(n_slots + links_into_target)`, which for a three-asset signed group with
+/// per-link decays is roughly a sixfold reduction.
+#[derive(Debug, Clone, PartialEq)]
+struct MvIndex {
+    /// Decay class of each slot.
+    slot_class: Vec<usize>,
+    /// Source stream of each slot.
+    slot_source: Vec<usize>,
+    /// Slot used by each link; parallel to `links`.
+    link_slot: Vec<usize>,
+    /// Link indices grouped by the stream they excite.
+    links_by_target: Vec<Vec<usize>>,
+    /// Slot indices grouped by the stream whose events feed them.
+    slots_by_source: Vec<Vec<usize>>,
+}
+
+impl MvIndex {
+    fn build(
+        d: usize,
+        links: &[(usize, usize)],
+        beta_class: &[usize],
+        n_beta_classes: usize,
+    ) -> Self {
+        // Dense lookup from (class, source) to slot; small enough to keep flat.
+        let mut lookup = vec![usize::MAX; n_beta_classes * d];
+        let mut slot_class = Vec::new();
+        let mut slot_source = Vec::new();
+        let mut link_slot = Vec::with_capacity(links.len());
+
+        for (li, &(_, j)) in links.iter().enumerate() {
+            let c = beta_class[li];
+            let key = c * d + j;
+            if lookup[key] == usize::MAX {
+                lookup[key] = slot_class.len();
+                slot_class.push(c);
+                slot_source.push(j);
+            }
+            link_slot.push(lookup[key]);
+        }
+
+        let mut links_by_target = vec![Vec::new(); d];
+        for (li, &(i, _)) in links.iter().enumerate() {
+            links_by_target[i].push(li);
+        }
+
+        let mut slots_by_source = vec![Vec::new(); d];
+        for (slot, &src) in slot_source.iter().enumerate() {
+            slots_by_source[src].push(slot);
+        }
+
+        Self {
+            slot_class,
+            slot_source,
+            link_slot,
+            links_by_target,
+            slots_by_source,
+        }
+    }
+
+    fn n_slots(&self) -> usize {
+        self.slot_class.len()
+    }
 }
 
 impl MvSpec {
+    fn assemble(
+        d: usize,
+        links: Vec<(usize, usize)>,
+        beta_class: Vec<usize>,
+        n_beta_classes: usize,
+    ) -> Self {
+        let index = MvIndex::build(d, &links, &beta_class, n_beta_classes);
+        Self {
+            d,
+            links,
+            beta_class,
+            n_beta_classes,
+            index,
+        }
+    }
+
     fn with_shared_decay(d: usize, links: Vec<(usize, usize)>) -> Self {
         let beta_class = vec![0; links.len()];
-        Self { d, links, beta_class, n_beta_classes: 1 }
+        Self::assemble(d, links, beta_class, 1)
     }
 
     /// Every possible link, including all self-excitation. `d^2` entries.
@@ -125,27 +216,25 @@ impl MvSpec {
     /// This is the resolution needed to read per-follower propagation speeds
     /// directly off a fit, at the cost of one extra parameter per link and a
     /// proportionally larger inner loop.
-    pub fn per_link_decay(mut self) -> Self {
-        self.n_beta_classes = self.links.len();
-        self.beta_class = (0..self.links.len()).collect();
-        self
+    pub fn per_link_decay(self) -> Self {
+        let n = self.links.len();
+        Self::assemble(self.d, self.links, (0..n).collect(), n)
     }
 
     /// Assign decay classes by an arbitrary rule over `(i, j)`.
     ///
     /// Classes are renumbered densely from the distinct values returned, so
     /// the rule may return any indices.
-    pub fn with_decay_classes(mut self, mut rule: impl FnMut(usize, usize) -> usize) -> Self {
+    pub fn with_decay_classes(self, mut rule: impl FnMut(usize, usize) -> usize) -> Self {
         let raw: Vec<usize> = self.links.iter().map(|&(i, j)| rule(i, j)).collect();
         let mut distinct: Vec<usize> = raw.clone();
         distinct.sort_unstable();
         distinct.dedup();
-        self.beta_class = raw
+        let beta_class: Vec<usize> = raw
             .iter()
             .map(|v| distinct.iter().position(|d| d == v).expect("value present"))
             .collect();
-        self.n_beta_classes = distinct.len();
-        self
+        Self::assemble(self.d, self.links, beta_class, distinct.len())
     }
 
     /// Total free parameters: `d` backgrounds, one branching entry per link,
@@ -209,7 +298,8 @@ impl MvParams {
 
     /// Decay of the link `(i, j)` under `spec`, or `None` if not a free link.
     pub fn beta_of(&self, spec: &MvSpec, i: usize, j: usize) -> Option<f64> {
-        spec.link_index(i, j).map(|li| self.betas[spec.beta_class[li]])
+        spec.link_index(i, j)
+            .map(|li| self.betas[spec.beta_class[li]])
     }
 
     /// Mean propagation lag of link `(i, j)`: the expectation of the
@@ -232,12 +322,9 @@ impl MvParams {
         let mut estimate = 0.0_f64;
 
         for _ in 0..500 {
-            for i in 0..d {
-                let mut acc = 0.0;
-                for j in 0..d {
-                    acc += self.n[i * d + j] * v[j];
-                }
-                next[i] = acc;
+            for (i, slot) in next.iter_mut().enumerate() {
+                let row = &self.n[i * d..(i + 1) * d];
+                *slot = row.iter().zip(&v).map(|(a, b)| a * b).sum();
             }
             let norm = next.iter().map(|x| x * x).sum::<f64>().sqrt();
             if norm <= 1e-300 {
@@ -285,7 +372,11 @@ pub struct MvEvents {
 
 impl MvEvents {
     pub fn new(d: usize) -> Self {
-        Self { times: Vec::new(), dims: Vec::new(), d }
+        Self {
+            times: Vec::new(),
+            dims: Vec::new(),
+            d,
+        }
     }
 
     /// Build from per-stream event times, merging into chronological order.
@@ -324,10 +415,6 @@ impl MvEvents {
         }
         counts
     }
-
-    fn is_sorted(&self) -> bool {
-        self.times.windows(2).all(|w| w[0] <= w[1])
-    }
 }
 
 /// Simulate a multivariate Hawkes process on `[0, t_max]` by Ogata thinning.
@@ -341,22 +428,31 @@ impl MvEvents {
 pub fn simulate_mv(params: &MvParams, spec: &MvSpec, t_max: f64, seed: u64) -> MvEvents {
     let d = spec.d;
     assert_eq!(params.d, d, "params and spec disagree on dimension");
+    assert_eq!(
+        params.betas.len(),
+        spec.n_beta_classes,
+        "params carry {} decays but spec declares {} classes",
+        params.betas.len(),
+        spec.n_beta_classes
+    );
     assert!(t_max > 0.0);
+
+    let idx = &spec.index;
+    let n_slots = idx.n_slots();
     let nc = spec.n_beta_classes;
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
     let mut events = MvEvents::new(d);
-    // Decayed kernel sums, indexed [class * d + source].
-    let mut r = vec![0.0_f64; nc * d];
+    let mut r = vec![0.0_f64; n_slots];
     let mut lambda = vec![0.0_f64; d];
+    let mut class_decay = vec![0.0_f64; nc];
     let mut t = 0.0_f64;
 
     let intensities = |r: &[f64], lambda: &mut [f64]| -> f64 {
         lambda.copy_from_slice(&params.mu);
         for (li, &(i, j)) in spec.links.iter().enumerate() {
             let c = spec.beta_class[li];
-            let b = params.betas[c];
-            lambda[i] += params.n[i * d + j] * b * r[c * d + j];
+            lambda[i] += params.n[i * d + j] * params.betas[c] * r[idx.link_slot[li]];
         }
         lambda.iter().sum()
     };
@@ -374,11 +470,11 @@ pub fn simulate_mv(params: &MvParams, spec: &MvSpec, t_max: f64, seed: u64) -> M
             break;
         }
 
-        for c in 0..nc {
-            let decay = (-params.betas[c] * w).exp();
-            for j in 0..d {
-                r[c * d + j] *= decay;
-            }
+        for (c, slot) in class_decay.iter_mut().enumerate() {
+            *slot = (-params.betas[c] * w).exp();
+        }
+        for slot in 0..n_slots {
+            r[slot] *= class_decay[idx.slot_class[slot]];
         }
 
         let total = intensities(&r, &mut lambda);
@@ -386,8 +482,8 @@ pub fn simulate_mv(params: &MvParams, spec: &MvSpec, t_max: f64, seed: u64) -> M
         if accept * lambda_bar <= total {
             let mut pick: f64 = rng.gen_range(0.0..1.0) * total;
             let mut chosen = d - 1;
-            for i in 0..d {
-                pick -= lambda[i];
+            for (i, &li) in lambda.iter().enumerate() {
+                pick -= li;
                 if pick <= 0.0 {
                     chosen = i;
                     break;
@@ -395,8 +491,8 @@ pub fn simulate_mv(params: &MvParams, spec: &MvSpec, t_max: f64, seed: u64) -> M
             }
             events.times.push(t);
             events.dims.push(chosen as u32);
-            for c in 0..nc {
-                r[c * d + chosen] += 1.0;
+            for &slot in &idx.slots_by_source[chosen] {
+                r[slot] += 1.0;
             }
         }
     }
@@ -418,16 +514,20 @@ pub fn mv_log_likelihood_and_grad(
 ) -> f64 {
     let d = spec.d;
     let nc = spec.n_beta_classes;
+    let idx = &spec.index;
+    let n_slots = idx.n_slots();
     let beta_off = spec.beta_offset();
     debug_assert_eq!(grad.len(), spec.n_params());
+    debug_assert_eq!(params.betas.len(), nc);
     grad.fill(0.0);
 
     let mut ll = 0.0_f64;
-    // r[c * d + j] and its derivative with respect to beta_c.
-    let mut r = vec![0.0_f64; nc * d];
-    let mut dr = vec![0.0_f64; nc * d];
-    // Per-event contribution of each link to the intensity, reused between the
-    // value and gradient passes over links.
+    // Decayed kernel sums per slot, and their derivatives with respect to the
+    // slot's decay rate.
+    let mut r = vec![0.0_f64; n_slots];
+    let mut dr = vec![0.0_f64; n_slots];
+    // One exponential per class per event, reused across the slots sharing it.
+    let mut class_decay = vec![0.0_f64; nc];
     let mut t_prev = 0.0_f64;
 
     for k in 0..events.len() {
@@ -435,76 +535,69 @@ pub fn mv_log_likelihood_and_grad(
         let i = events.dims[k] as usize;
         let dt = t - t_prev;
 
-        for c in 0..nc {
-            let b = params.betas[c];
-            let decay = (-b * dt).exp();
-            for j in 0..d {
-                let idx = c * d + j;
-                // Order matters: dr depends on the pre-decay r.
-                dr[idx] = decay * (dr[idx] - dt * r[idx]);
-                r[idx] *= decay;
-            }
+        for (c, slot) in class_decay.iter_mut().enumerate() {
+            *slot = (-params.betas[c] * dt).exp();
+        }
+        for slot in 0..n_slots {
+            let decay = class_decay[idx.slot_class[slot]];
+            // Order matters: dr depends on the pre-decay r.
+            dr[slot] = decay * (dr[slot] - dt * r[slot]);
+            r[slot] *= decay;
         }
 
-        // lambda_i = mu_i + sum over links into i of n_ij * beta_c * r[c][j]
+        // Only links that actually excite stream i are visited.
+        let incoming = &idx.links_by_target[i];
         let mut lambda = params.mu[i];
-        for (li, &(a_i, a_j)) in spec.links.iter().enumerate() {
-            if a_i != i {
-                continue;
-            }
+        for &li in incoming {
+            let (_, j) = spec.links[li];
             let c = spec.beta_class[li];
-            lambda += params.n[a_i * d + a_j] * params.betas[c] * r[c * d + a_j];
+            lambda += params.n[i * d + j] * params.betas[c] * r[idx.link_slot[li]];
         }
         let lambda = lambda.max(LAMBDA_FLOOR);
         ll += lambda.ln();
 
         let inv = 1.0 / lambda;
         grad[i] += inv; // d/d mu_i
-        for (li, &(a_i, a_j)) in spec.links.iter().enumerate() {
-            if a_i != i {
-                continue;
-            }
+        for &li in incoming {
+            let (_, j) = spec.links[li];
             let c = spec.beta_class[li];
             let b = params.betas[c];
-            let idx = c * d + a_j;
-            let nij = params.n[a_i * d + a_j];
-            // d lambda / d n_ij
-            grad[d + li] += b * r[idx] * inv;
-            // d lambda / d beta_c, accumulated across every link in class c
-            grad[beta_off + c] += nij * (r[idx] + b * dr[idx]) * inv;
+            let slot = idx.link_slot[li];
+            let nij = params.n[i * d + j];
+            grad[d + li] += b * r[slot] * inv;
+            grad[beta_off + c] += nij * (r[slot] + b * dr[slot]) * inv;
         }
 
-        for c in 0..nc {
-            r[c * d + i] += 1.0;
+        for &slot in &idx.slots_by_source[i] {
+            r[slot] += 1.0;
         }
         t_prev = t;
     }
 
-    // Compensator. For class c and source j, cc[c][j] is the kernel mass that
-    // j's events contribute to any stream excited through class c.
-    let mut cc = vec![0.0_f64; nc * d];
-    let mut dcc = vec![0.0_f64; nc * d];
+    // Compensator, accumulated per slot for the same reason.
+    let mut cc = vec![0.0_f64; n_slots];
+    let mut dcc = vec![0.0_f64; n_slots];
     for k in 0..events.len() {
         let j = events.dims[k] as usize;
-        let s = t_max - events.times[k];
-        for c in 0..nc {
-            let e = (-params.betas[c] * s).exp();
-            cc[c * d + j] += 1.0 - e;
-            dcc[c * d + j] += s * e;
+        let elapsed = t_max - events.times[k];
+        for &slot in &idx.slots_by_source[j] {
+            let e = (-params.betas[idx.slot_class[slot]] * elapsed).exp();
+            cc[slot] += 1.0 - e;
+            dcc[slot] += elapsed * e;
         }
     }
 
-    for i in 0..d {
+    for (i, g) in grad.iter_mut().enumerate().take(d) {
         ll -= params.mu[i] * t_max;
-        grad[i] -= t_max;
+        *g -= t_max;
     }
     for (li, &(i, j)) in spec.links.iter().enumerate() {
         let c = spec.beta_class[li];
-        let idx = c * d + j;
+        let slot = idx.link_slot[li];
         let nij = params.n[i * d + j];
-        ll -= nij * cc[idx];
-        grad[d + li] -= cc[idx];
-        grad[beta_off + c] -= nij * dcc[idx];
+        ll -= nij * cc[slot];
+        grad[d + li] -= cc[slot];
+        grad[beta_off + c] -= nij * dcc[slot];
     }
 
     ll
@@ -621,11 +714,13 @@ pub struct MvFitResult {
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum MvFitError {
     #[error("stream {stream} has {got} events, below the required {required}")]
-    TooFewEvents { stream: usize, got: usize, required: usize },
-    #[error("observation window must be positive, got {0}")]
-    InvalidWindow(f64),
-    #[error("events are not in chronological order")]
-    UnsortedEvents,
+    TooFewEvents {
+        stream: usize,
+        got: usize,
+        required: usize,
+    },
+    #[error(transparent)]
+    InvalidEvents(#[from] EventError),
     #[error("event dimension {0} is out of range")]
     DimensionOutOfRange(usize),
     #[error("all optimiser starts failed to produce a finite optimum")]
@@ -640,12 +735,9 @@ pub fn fit_mv(
     spec: &MvSpec,
     cfg: &MvFitConfig,
 ) -> Result<MvFitResult, MvFitError> {
-    if t_max <= 0.0 || !t_max.is_finite() {
-        return Err(MvFitError::InvalidWindow(t_max));
-    }
-    if !events.is_sorted() {
-        return Err(MvFitError::UnsortedEvents);
-    }
+    // Structural validation first; see `crate::validate` for why an event
+    // outside the window is far more dangerous than an outright error.
+    validate_events(&events.times, t_max)?;
     if let Some(&bad) = events.dims.iter().find(|&&dim| dim as usize >= spec.d) {
         return Err(MvFitError::DimensionOutOfRange(bad as usize));
     }
@@ -698,8 +790,8 @@ pub fn fit_mv(
 
             // Seed each background consistently with its observed rate: for a
             // stationary process rate_i ~ mu_i / (1 - rho).
-            for i in 0..spec.d {
-                let rate = counts[i] as f64 / t_max;
+            for (i, &count) in counts.iter().enumerate() {
+                let rate = count as f64 / t_max;
                 work.mu[i] = (rate * (1.0 - rho0)).max(1e-8);
             }
             // Spread the target branching mass across each row's free links so
@@ -745,10 +837,11 @@ mod tests {
     /// only itself. The minimal leader/follower case.
     fn leader_follower_params() -> MvParams {
         let d = 2;
+        let at = |i: usize, j: usize| i * d + j;
         let mut n = vec![0.0; d * d];
-        n[0 * d + 0] = 0.4; // leader self-excitation
-        n[1 * d + 1] = 0.3; // follower self-excitation
-        n[1 * d + 0] = 0.5; // leader -> follower
+        n[at(0, 0)] = 0.4; // leader self-excitation
+        n[at(1, 1)] = 0.3; // follower self-excitation
+        n[at(1, 0)] = 0.5; // leader -> follower
         MvParams::with_shared_beta(vec![1.0, 0.6], n, 1.0)
     }
 
@@ -770,7 +863,11 @@ mod tests {
     #[test]
     fn spectral_radius_matches_closed_form_for_a_triangular_matrix() {
         let p = leader_follower_params();
-        assert!((p.spectral_radius() - 0.4).abs() < 1e-6, "{}", p.spectral_radius());
+        assert!(
+            (p.spectral_radius() - 0.4).abs() < 1e-6,
+            "{}",
+            p.spectral_radius()
+        );
         assert!(p.is_stationary());
     }
 
@@ -819,8 +916,12 @@ mod tests {
     fn simulation_produces_sorted_events_for_every_stream() {
         let p = leader_follower_params();
         let ev = simulate_mv(&p, &leader_follower_spec(), 2_000.0, 1);
-        assert!(ev.is_sorted());
-        assert!(ev.counts().iter().all(|&c| c > 100), "counts {:?}", ev.counts());
+        assert!(crate::validate::validate_events(&ev.times, 2_000.0).is_ok());
+        assert!(
+            ev.counts().iter().all(|&c| c > 100),
+            "counts {:?}",
+            ev.counts()
+        );
     }
 
     /// The stationary rate vector solves `r = mu + N r`. Checking the simulator
@@ -905,9 +1006,16 @@ mod tests {
 
         for (i, j, want) in [(0, 0, 0.4), (1, 1, 0.3), (1, 0, 0.5)] {
             let got = res.params.branching_at(i, j);
-            assert!((got - want).abs() < 0.08, "N[{i}][{j}]: got {got} want {want}");
+            assert!(
+                (got - want).abs() < 0.08,
+                "N[{i}][{j}]: got {got} want {want}"
+            );
         }
-        assert!((res.params.betas[0] - 1.0).abs() < 0.15, "beta {}", res.params.betas[0]);
+        assert!(
+            (res.params.betas[0] - 1.0).abs() < 0.15,
+            "beta {}",
+            res.params.betas[0]
+        );
     }
 
     /// The critical negative control for cross-asset work: genuinely
@@ -975,11 +1083,43 @@ mod tests {
 
     #[test]
     fn rejects_unsorted_events() {
-        let ev = MvEvents { times: vec![1.0, 0.5], dims: vec![0, 1], d: 2 };
-        assert_eq!(
-            fit_mv(&ev, 10.0, &MvSpec::full(2), &MvFitConfig::default()).unwrap_err(),
-            MvFitError::UnsortedEvents
-        );
+        let ev = MvEvents {
+            times: vec![1.0, 0.5],
+            dims: vec![0, 1],
+            d: 2,
+        };
+        assert!(matches!(
+            fit_mv(&ev, 10.0, &MvSpec::full(2), &MvFitConfig::default()),
+            Err(MvFitError::InvalidEvents(EventError::Unsorted { .. }))
+        ));
+    }
+
+    /// Same silent-garbage regression guarded in the univariate fitter: a
+    /// window shorter than the data must be rejected, not fitted.
+    #[test]
+    fn rejects_events_beyond_the_window() {
+        let truth = leader_follower_params();
+        let spec = leader_follower_spec();
+        let ev = simulate_mv(&truth, &spec, 2_000.0, 77);
+        assert!(matches!(
+            fit_mv(&ev, 1_000.0, &spec, &MvFitConfig::default()),
+            Err(MvFitError::InvalidEvents(EventError::OutsideWindow { .. }))
+        ));
+    }
+
+    /// Bundled exchange timestamps are legitimate input across streams too.
+    #[test]
+    fn tolerates_repeated_timestamps_across_streams() {
+        let truth = leader_follower_params();
+        let spec = leader_follower_spec();
+        let t_max = 3_000.0;
+        let mut ev = simulate_mv(&truth, &spec, t_max, 78);
+        for i in (1..ev.times.len()).step_by(2) {
+            ev.times[i] = ev.times[i - 1];
+        }
+        let res = fit_mv(&ev, t_max, &spec, &MvFitConfig::default())
+            .expect("bundled timestamps must remain fittable");
+        assert!(res.params.spectral_radius().is_finite());
     }
 
     #[test]
