@@ -1,0 +1,14 @@
+[package]
+name = "rh-iex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streaming parser for IEX HIST pcap captures of the DEEP depth-of-book feed"
+
+[dependencies]
+rh-core = { path = "../rh-core" }
+thiserror.workspace = true
+flate2 = "1"
+
+[dev-dependencies]
