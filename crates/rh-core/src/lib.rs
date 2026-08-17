@@ -30,12 +30,16 @@
 //!   detection must be checked against the regime-shift null before it is
 //!   believed.
 
+pub mod diagnostics;
 pub mod likelihood;
 pub mod mle;
 pub mod optimize;
 pub mod params;
 pub mod simulate;
 
+pub use diagnostics::{
+    goodness_of_fit, ks_uniform, moment_branching_ratio, GoodnessOfFit, KsTest, MomentEstimate,
+};
 pub use likelihood::{compensator_at_events, log_likelihood, log_likelihood_and_grad};
 pub use mle::{fit, FitConfig, FitError, FitResult};
 pub use params::{ExpParams, N_MAX};
