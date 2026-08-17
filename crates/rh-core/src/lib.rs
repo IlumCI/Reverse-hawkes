@@ -36,10 +36,15 @@ pub mod mle;
 pub mod multivariate;
 pub mod optimize;
 pub mod params;
+pub mod signed;
 pub mod simulate;
 
 pub use multivariate::{
     fit_mv, simulate_mv, MvEvents, MvFitConfig, MvFitError, MvFitResult, MvParams, MvSpec,
+};
+pub use signed::{
+    discover_spec, dominant_asset, out_degree, quadrants, star_spec, DecayGranularity, LinkStat,
+    Quadrants, Sign, SignedLayout,
 };
 
 pub use diagnostics::{
