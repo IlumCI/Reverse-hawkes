@@ -25,6 +25,66 @@ use serde::{Deserialize, Serialize};
 /// above 1 it should be read purely as a criticality gauge.
 pub const N_MAX: f64 = 2.0;
 
+/// Bounds enforced on the parameters during calibration.
+///
+/// # Why a lower bound on `beta` is necessary
+///
+/// The kernel memory is `1 / beta`. When that exceeds the observation window
+/// the kernel is effectively *constant* across all the data, and becomes
+/// indistinguishable from the background rate `mu`. The likelihood can then
+/// trade freely between them, and the optimiser will happily walk into that
+/// direction because it wins by a fraction of a nat.
+///
+/// Measured before this bound existed: roughly 5% of pure Poisson streams
+/// (true `n = 0`) calibrated to `n = 2.0` — the cap — with `beta` around
+/// `1e-5`, a memory 45 times longer than the window that produced the data.
+/// Those fits converged cleanly and had higher likelihood than the honest
+/// Poisson solution. Nothing about the result looked wrong.
+///
+/// Bounding `beta` from below so the kernel memory cannot exceed the window is
+/// an identifiability constraint, not a regularisation choice: outside it the
+/// branching ratio simply is not estimable from the data at hand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParamBounds {
+    /// Smallest permitted decay rate, i.e. the longest permitted kernel memory.
+    pub beta_min: f64,
+    /// Largest permitted branching ratio.
+    pub n_max: f64,
+}
+
+impl Default for ParamBounds {
+    fn default() -> Self {
+        Self {
+            beta_min: 0.0,
+            n_max: N_MAX,
+        }
+    }
+}
+
+impl ParamBounds {
+    /// Bounds appropriate for a window of length `t_max`, allowing kernel
+    /// memory up to `memory_fraction` times the window.
+    ///
+    /// A fraction of 1.0 means the excitation must decay within the span of
+    /// the data, which is the weakest bound that keeps `n` identifiable.
+    pub fn for_window(t_max: f64, memory_fraction: f64) -> Self {
+        assert!(t_max > 0.0 && memory_fraction > 0.0);
+        Self {
+            beta_min: 1.0 / (memory_fraction * t_max),
+            n_max: N_MAX,
+        }
+    }
+
+    /// Longest kernel memory this bound permits.
+    pub fn max_memory(&self) -> f64 {
+        if self.beta_min > 0.0 {
+            1.0 / self.beta_min
+        } else {
+            f64::INFINITY
+        }
+    }
+}
+
 /// Parameters of a univariate exponential-kernel Hawkes process.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ExpParams {
@@ -72,27 +132,49 @@ impl ExpParams {
 
     /// Map to the unconstrained coordinates the optimiser works in.
     ///
-    /// Constraints (`mu > 0`, `0 < n < N_MAX`, `beta > 0`) are enforced by
-    /// construction through this reparameterisation, which lets us use an
+    /// Constraints (`mu > 0`, `0 < n < n_max`, `beta > beta_min`) are enforced
+    /// by construction through this reparameterisation, which lets us use an
     /// unconstrained quasi-Newton method instead of a bounded solver.
+    pub fn to_unconstrained_with(self, bounds: &ParamBounds) -> [f64; 3] {
+        [
+            self.mu.ln(),
+            logit(self.n / bounds.n_max),
+            (self.beta - bounds.beta_min).max(1e-300).ln(),
+        ]
+    }
+
+    /// Inverse of [`ExpParams::to_unconstrained_with`].
+    pub fn from_unconstrained_with(theta: &[f64; 3], bounds: &ParamBounds) -> Self {
+        Self {
+            mu: clamped_exp(theta[0]),
+            n: bounds.n_max * sigmoid(theta[1]),
+            beta: bounds.beta_min + clamped_exp(theta[2]),
+        }
+    }
+
+    /// Chain-rule factors `d(param)/d(theta)` under `bounds`.
+    pub fn unconstrained_jacobian_with(&self, bounds: &ParamBounds) -> [f64; 3] {
+        let s = self.n / bounds.n_max;
+        [
+            self.mu,
+            bounds.n_max * s * (1.0 - s),
+            self.beta - bounds.beta_min,
+        ]
+    }
+
+    /// Unbounded mapping, equivalent to [`ParamBounds::default`].
     pub fn to_unconstrained(self) -> [f64; 3] {
-        [self.mu.ln(), logit(self.n / N_MAX), self.beta.ln()]
+        self.to_unconstrained_with(&ParamBounds::default())
     }
 
     /// Inverse of [`ExpParams::to_unconstrained`].
     pub fn from_unconstrained(theta: &[f64; 3]) -> Self {
-        Self {
-            mu: clamped_exp(theta[0]),
-            n: N_MAX * sigmoid(theta[1]),
-            beta: clamped_exp(theta[2]),
-        }
+        Self::from_unconstrained_with(theta, &ParamBounds::default())
     }
 
-    /// Chain-rule factors `d(param)/d(theta)` for converting a gradient in
-    /// natural coordinates to one in unconstrained coordinates.
+    /// Chain-rule factors under the default (unbounded) mapping.
     pub fn unconstrained_jacobian(&self) -> [f64; 3] {
-        let s = self.n / N_MAX;
-        [self.mu, N_MAX * s * (1.0 - s), self.beta]
+        self.unconstrained_jacobian_with(&ParamBounds::default())
     }
 }
 

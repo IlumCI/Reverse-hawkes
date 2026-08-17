@@ -31,11 +31,14 @@
 //!   believed.
 
 pub mod diagnostics;
+pub mod dither;
 pub mod likelihood;
 pub mod mle;
 pub mod multivariate;
+pub mod nulls;
 pub mod optimize;
 pub mod params;
+pub mod seasonality;
 pub mod signed;
 pub mod simulate;
 pub mod validate;
@@ -51,8 +54,13 @@ pub use signed::{
 pub use diagnostics::{
     goodness_of_fit, ks_uniform, moment_branching_ratio, GoodnessOfFit, KsTest, MomentEstimate,
 };
+pub use dither::{
+    bootstrap_branching_ratio, dither_timestamps, BootstrapConfig, BootstrapError, BootstrapSummary,
+};
 pub use likelihood::{compensator_at_events, log_likelihood, log_likelihood_and_grad};
 pub use mle::{fit, FitConfig, FitError, FitResult};
+pub use nulls::{run_null_battery, NullBattery, NullConfig, NullError, NullOutcome};
 pub use params::{ExpParams, N_MAX};
+pub use seasonality::{to_business_time, IntradayProfile};
 pub use simulate::{simulate, simulate_poisson, simulate_regime_shift_poisson, thin};
 pub use validate::{validate_events, validate_window, EventError};

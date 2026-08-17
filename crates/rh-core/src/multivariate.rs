@@ -46,7 +46,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 use crate::optimize::{minimize, BfgsConfig};
-use crate::params::N_MAX;
+use crate::params::{ParamBounds, N_MAX};
 use crate::validate::{validate_events, EventError};
 
 /// Floor on the conditional intensity before taking a logarithm, matching the
@@ -608,6 +608,34 @@ pub fn mv_log_likelihood_and_grad(
 /// `mu` and the decays are positive, so they take a log transform. The
 /// branching entries take a scaled logit, bounding them to `(0, N_MAX)`. That
 /// bound is what prevents the amplitude/decay ratio from diverging.
+pub fn pack_with(spec: &MvSpec, params: &MvParams, bounds: &ParamBounds) -> Vec<f64> {
+    let mut theta = Vec::with_capacity(spec.n_params());
+    for i in 0..spec.d {
+        theta.push(params.mu[i].max(1e-300).ln());
+    }
+    for &(i, j) in &spec.links {
+        theta.push(logit(params.branching_at(i, j) / N_MAX));
+    }
+    for c in 0..spec.n_beta_classes {
+        theta.push((params.betas[c] - bounds.beta_min).max(1e-300).ln());
+    }
+    theta
+}
+
+pub fn unpack_with(spec: &MvSpec, theta: &[f64], bounds: &ParamBounds) -> MvParams {
+    let d = spec.d;
+    let mu: Vec<f64> = (0..d).map(|i| clamped_exp(theta[i])).collect();
+    let mut n = vec![0.0_f64; d * d];
+    for (li, &(i, j)) in spec.links.iter().enumerate() {
+        n[i * d + j] = N_MAX * sigmoid(theta[d + li]);
+    }
+    let beta_off = spec.beta_offset();
+    let betas: Vec<f64> = (0..spec.n_beta_classes)
+        .map(|c| bounds.beta_min + clamped_exp(theta[beta_off + c]))
+        .collect();
+    MvParams { d, mu, n, betas }
+}
+
 pub fn pack(spec: &MvSpec, params: &MvParams) -> Vec<f64> {
     let mut theta = Vec::with_capacity(spec.n_params());
     for i in 0..spec.d {
@@ -638,7 +666,7 @@ pub fn unpack(spec: &MvSpec, theta: &[f64]) -> MvParams {
 
 /// Chain-rule factors `d(param)/d(theta)`, used to convert a natural-coordinate
 /// gradient into an unconstrained one.
-fn unconstrained_jacobian(spec: &MvSpec, params: &MvParams) -> Vec<f64> {
+fn unconstrained_jacobian_with(spec: &MvSpec, params: &MvParams, bounds: &ParamBounds) -> Vec<f64> {
     let mut jac = Vec::with_capacity(spec.n_params());
     for i in 0..spec.d {
         jac.push(params.mu[i]);
@@ -648,7 +676,7 @@ fn unconstrained_jacobian(spec: &MvSpec, params: &MvParams) -> Vec<f64> {
         jac.push(N_MAX * s * (1.0 - s));
     }
     for c in 0..spec.n_beta_classes {
-        jac.push(params.betas[c]);
+        jac.push(params.betas[c] - bounds.beta_min);
     }
     jac
 }
@@ -688,6 +716,11 @@ pub struct MvFitConfig {
     pub bfgs: BfgsConfig,
     /// Minimum events per stream required to attempt a fit.
     pub min_events_per_stream: usize,
+    /// Longest permitted kernel memory, as a multiple of the window length.
+    /// See [`crate::params::ParamBounds`]: beyond the window a kernel is
+    /// constant across the data and its branching entry stops being
+    /// identifiable.
+    pub max_kernel_memory: f64,
 }
 
 impl Default for MvFitConfig {
@@ -697,6 +730,7 @@ impl Default for MvFitConfig {
             start_beta_multipliers: vec![0.02, 0.2, 2.0],
             bfgs: BfgsConfig::default(),
             min_events_per_stream: 50,
+            max_kernel_memory: 1.0,
         }
     }
 }
@@ -753,14 +787,16 @@ pub fn fit_mv(
         }
     }
 
+    let bounds = ParamBounds::for_window(t_max, cfg.max_kernel_memory);
+
     let objective = |theta: &[f64], grad_out: &mut [f64]| {
-        let p = unpack(spec, theta);
+        let p = unpack_with(spec, theta, &bounds);
         let ll = mv_log_likelihood_and_grad(events, t_max, spec, &p, grad_out);
         if !ll.is_finite() {
             grad_out.fill(0.0);
             return f64::INFINITY;
         }
-        let jac = unconstrained_jacobian(spec, &p);
+        let jac = unconstrained_jacobian_with(spec, &p, &bounds);
         for k in 0..grad_out.len() {
             grad_out[k] *= -jac[k];
         }
@@ -786,7 +822,7 @@ pub fn fit_mv(
 
     for &rho0 in &cfg.start_spectral_radii {
         for &bm in &cfg.start_beta_multipliers {
-            let beta0 = (bm / mean_interval).max(1e-8);
+            let beta0 = (bm / mean_interval).max(bounds.beta_min * 2.0);
 
             // Seed each background consistently with its observed rate: for a
             // stationary process rate_i ~ mu_i / (1 - rho).
@@ -802,7 +838,7 @@ pub fn fit_mv(
             }
             work.betas.iter_mut().for_each(|b| *b = beta0);
 
-            let start = pack(spec, &work);
+            let start = pack_with(spec, &work, &bounds);
             let outcome = minimize(objective, &start, &cfg.bfgs);
             if !outcome.value.is_finite() {
                 continue;
@@ -816,7 +852,7 @@ pub fn fit_mv(
     }
 
     let (theta, value, converged) = best.ok_or(MvFitError::AllStartsFailed)?;
-    let params = unpack(spec, &theta);
+    let params = unpack_with(spec, &theta, &bounds);
     let spectral_radius = params.spectral_radius();
 
     Ok(MvFitResult {
@@ -972,7 +1008,7 @@ mod tests {
         let mut grad = vec![0.0; spec.n_params()];
         mv_log_likelihood_and_grad(&ev, t_max, spec, p, &mut grad);
 
-        let jac = unconstrained_jacobian(spec, p);
+        let jac = unconstrained_jacobian_with(spec, p, &ParamBounds::default());
         let analytic: Vec<f64> = grad.iter().zip(&jac).map(|(g, j)| g * j).collect();
 
         let h = 1e-6;

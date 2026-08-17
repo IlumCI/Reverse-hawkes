@@ -15,7 +15,7 @@
 
 use crate::likelihood::log_likelihood_and_grad;
 use crate::optimize::{minimize, BfgsConfig, BfgsOutcome};
-use crate::params::ExpParams;
+use crate::params::{ExpParams, ParamBounds};
 use crate::validate::{validate_events, EventError};
 
 /// Configuration for a calibration run.
@@ -31,6 +31,14 @@ pub struct FitConfig {
     /// Filimonov & Sornette use windows containing at least ~100 events;
     /// below that the estimate of `n` is too noisy to act on.
     pub min_events: usize,
+    /// Longest permitted kernel memory, as a multiple of the window length.
+    ///
+    /// A kernel whose memory exceeds the observation window is constant across
+    /// the data and cannot be told apart from the background rate, so `n`
+    /// stops being identifiable. Leaving this unbounded made roughly 5% of
+    /// pure Poisson streams calibrate to the branching-ratio cap. See
+    /// [`ParamBounds`].
+    pub max_kernel_memory: f64,
 }
 
 impl Default for FitConfig {
@@ -40,6 +48,7 @@ impl Default for FitConfig {
             start_beta_multipliers: vec![0.5, 2.0, 10.0],
             bfgs: BfgsConfig::default(),
             min_events: 100,
+            max_kernel_memory: 1.0,
         }
     }
 }
@@ -93,16 +102,18 @@ pub fn fit(events: &[f64], t_max: f64, cfg: &FitConfig) -> Result<FitResult, Fit
         });
     }
 
+    let bounds = ParamBounds::for_window(t_max, cfg.max_kernel_memory);
+
     // Objective: negative log-likelihood in unconstrained coordinates.
     let objective = |theta: &[f64], grad_out: &mut [f64]| {
         let t = [theta[0], theta[1], theta[2]];
-        let params = ExpParams::from_unconstrained(&t);
+        let params = ExpParams::from_unconstrained_with(&t, &bounds);
         let (ll, grad) = log_likelihood_and_grad(events, t_max, &params);
         if !ll.is_finite() {
             grad_out.fill(0.0);
             return f64::INFINITY;
         }
-        let jac = params.unconstrained_jacobian();
+        let jac = params.unconstrained_jacobian_with(&bounds);
         // Chain rule, negated because we minimise.
         for i in 0..3 {
             grad_out[i] = -grad[i] * jac[i];
@@ -124,8 +135,8 @@ pub fn fit(events: &[f64], t_max: f64, cfg: &FitConfig) -> Result<FitResult, Fit
             // every start on the manifold that reproduces the observed event
             // count, which converges far more reliably than a fixed guess.
             let mu0 = (rate * (1.0 - n0)).max(1e-8);
-            let beta0 = (bm / mean_interval).max(1e-8);
-            let start = ExpParams::new(mu0, n0, beta0).to_unconstrained();
+            let beta0 = (bm / mean_interval).max(bounds.beta_min * 2.0);
+            let start = ExpParams::new(mu0, n0, beta0).to_unconstrained_with(&bounds);
 
             let outcome = minimize(objective, &start, &cfg.bfgs);
             if !outcome.value.is_finite() {
@@ -135,7 +146,7 @@ pub fn fit(events: &[f64], t_max: f64, cfg: &FitConfig) -> Result<FitResult, Fit
             optima.push(outcome.value);
 
             let theta = [outcome.x[0], outcome.x[1], outcome.x[2]];
-            let params = ExpParams::from_unconstrained(&theta);
+            let params = ExpParams::from_unconstrained_with(&theta, &bounds);
             match &best {
                 Some((b, _)) if b.value <= outcome.value => {}
                 _ => best = Some((outcome, params)),

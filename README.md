@@ -25,7 +25,7 @@ natural estimator for it.
 signed cross-asset model. Data ingestion and the detector are not yet built.
 
 ```
-cargo test --release     # 75 tests
+cargo test --release     # 105 tests
 cargo bench              # cost measurements used to budget the sweep
 cargo run --release --example thinning_study
 ```
@@ -69,6 +69,81 @@ All four are estimated, never assumed. Each cross channel can carry its own
 decay rate, so a buy channel that propagates in eight minutes and a sell channel
 that propagates in two are distinguishable rather than averaged together.
 
+## Guard rails
+
+A high branching ratio is not, on its own, evidence of anything. Three
+mechanisms produce one from data containing no triggering at all, so each has a
+countermeasure that runs before a detection is believed.
+
+### Identifiability bound on the kernel
+
+Kernel memory is `1/beta`. When it exceeds the observation window the kernel is
+constant across all the data and becomes indistinguishable from the background
+rate, so the likelihood trades freely between them.
+
+Measured before this bound existed: **roughly 5% of pure Poisson streams
+(true `n = 0`) calibrated to `n = 2.0`** — the cap — with kernel memories tens
+of times longer than the window that produced them. Those fits converged
+cleanly and beat the honest Poisson solution on likelihood. Nothing about them
+looked wrong.
+
+| | mean | p95 | max | fits with `n > 0.3` |
+|---|---|---|---|---|
+| Unbounded memory | 0.137 | **2.000** | **2.000** | 3/60 |
+| Memory ≤ window | 0.040 | 0.141 | 0.211 | **0/60** |
+
+This is an identifiability constraint, not regularisation: outside it the
+branching ratio is not estimable from the data at hand.
+
+### Business-time transform
+
+Trading activity follows a pronounced intraday U-shape. A model with a constant
+background can only explain a rising arrival rate as self-excitation, so
+seasonality is read as endogeneity. Integrating an intraday profile gives a
+monotone map into a clock where the baseline is flat, satisfying the assumption
+the model actually makes. Tested both ways: it removes the spurious
+self-excitation from an inhomogeneous Poisson process, and leaves genuine
+self-excitation intact.
+
+### Timestamp dithering
+
+Exchange feeds bundle messages onto identical stamps, and a run of zero
+inter-event gaps reads as an instantaneous burst — the signature of extreme
+self-excitation. Events sharing a stamp are redistributed within their
+resolution interval, bounded by the next distinct stamp so the reported
+ordering survives. Repeating over independent dithers turns a point estimate
+into a distribution whose spread *is* the uncertainty the quantisation injects.
+
+### Null battery
+
+Each null generates surrogates sharing some property of the observed data but
+containing no self-excitation, giving the branching ratio that property alone
+produces. A detection must beat **all** of them; the battery is a conjunction,
+not a vote.
+
+The regime-shift null is the one that matters, and it is partly circular: it is
+matched to the observed window's own count trajectory, which for a real cascade
+was produced by the triggering being tested. Segment finely enough and it
+reproduces the data by construction. Measured on a 3,000-unit window, real
+Hawkes (`n = 0.7`) against pure regime-shifting Poisson (true `n = 0`,
+observed `n = 0.98`):
+
+| segments | real Hawkes | regime-shift Poisson |
+|---|---|---|
+| 4 | survives | **survives** — null too weak |
+| 8 | survives | rejected |
+| **12** | **survives** | **rejected** — default |
+| 16 | survives | rejected |
+| 32 | **rejected** — null too strict | rejected |
+
+The usable band is roughly 8–16 on this geometry, and the right value depends
+on the ratio of window length to excitation timescale. Fix it in advance and
+report it, rather than tuning until the answer looks good.
+
+Note also that the add-one correction floors the p-value at `1/(B+1)`, so
+testing at `alpha = 0.05` needs at least 20 surrogates. Fewer and no
+observation can be significant however strong it is.
+
 ## What the tests actually assert
 
 The negative controls matter more than the positive ones:
@@ -81,13 +156,18 @@ The negative controls matter more than the positive ones:
 | Recursion matches a naive O(N²) oracle | Silent algebra errors in the fast path |
 | Analytic gradients match central differences | Silent errors in the derivatives |
 | Regime-shift Poisson yields spurious `n > 0.3` | Documents our own dominant false-positive mode |
+| Pure Poisson never reaches `n > 0.3` across 40 seeds | Regression guard on the identifiability bound |
+| Default null settings separate triggering from rate change | The battery's whole purpose, at shipped settings |
+| Dithering reduces the error quantisation introduces | The correction actually corrects |
+| Business time leaves genuine self-excitation intact | The transform removes seasonality, not signal |
 
-That last one is deliberately an assertion that the estimator **is** fooled. A
-pure Poisson process with a shifting rate has a true branching ratio of exactly
-zero, yet both the moment estimator and full maximum likelihood report
-substantial self-excitation. Since a cascade *is* an activity ramp, this is the
-failure mode that would otherwise quietly invalidate every detection, so it is
-pinned in the test suite rather than left as a caveat.
+The regime-shift row is deliberately an assertion that the estimator **is**
+fooled. A pure Poisson process with a shifting rate has a true branching ratio
+of exactly zero, yet both the moment estimator and full maximum likelihood
+report substantial self-excitation. Since a cascade *is* an activity ramp, this
+is the failure mode that would otherwise quietly invalidate every detection, so
+it is pinned in the test suite rather than left as a caveat — and the null
+battery exists to catch it.
 
 ## Input validation is not optional
 
@@ -156,6 +236,9 @@ crates/rh-core/
   multivariate.rs   branching matrix, decay classes, spectral radius
   signed.rs         buy/sell streams, quadrants, leader out-degree
   validate.rs       event-stream validation
+  dither.rs         timestamp dithering, bootstrap intervals
+  seasonality.rs    intraday profile, business-time transform
+  nulls.rs          the three-model null battery
 ```
 
 ## License
