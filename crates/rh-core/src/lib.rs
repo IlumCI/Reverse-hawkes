@@ -33,9 +33,14 @@
 pub mod diagnostics;
 pub mod likelihood;
 pub mod mle;
+pub mod multivariate;
 pub mod optimize;
 pub mod params;
 pub mod simulate;
+
+pub use multivariate::{
+    fit_mv, simulate_mv, MvEvents, MvFitConfig, MvFitError, MvFitResult, MvParams, MvSpec,
+};
 
 pub use diagnostics::{
     goodness_of_fit, ks_uniform, moment_branching_ratio, GoodnessOfFit, KsTest, MomentEstimate,

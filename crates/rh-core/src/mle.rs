@@ -92,18 +92,20 @@ pub fn fit(events: &[f64], t_max: f64, cfg: &FitConfig) -> Result<FitResult, Fit
     }
 
     // Objective: negative log-likelihood in unconstrained coordinates.
-    let objective = |theta: &[f64; 3]| {
-        let params = ExpParams::from_unconstrained(theta);
+    let objective = |theta: &[f64], grad_out: &mut [f64]| {
+        let t = [theta[0], theta[1], theta[2]];
+        let params = ExpParams::from_unconstrained(&t);
         let (ll, grad) = log_likelihood_and_grad(events, t_max, &params);
         if !ll.is_finite() {
-            return (f64::INFINITY, [0.0; 3]);
+            grad_out.fill(0.0);
+            return f64::INFINITY;
         }
         let jac = params.unconstrained_jacobian();
         // Chain rule, negated because we minimise.
-        (
-            -ll,
-            [-grad[0] * jac[0], -grad[1] * jac[1], -grad[2] * jac[2]],
-        )
+        for i in 0..3 {
+            grad_out[i] = -grad[i] * jac[i];
+        }
+        -ll
     };
 
     let rate = events.len() as f64 / t_max;
@@ -123,14 +125,15 @@ pub fn fit(events: &[f64], t_max: f64, cfg: &FitConfig) -> Result<FitResult, Fit
             let beta0 = (bm / mean_interval).max(1e-8);
             let start = ExpParams::new(mu0, n0, beta0).to_unconstrained();
 
-            let outcome = minimize(objective, start, &cfg.bfgs);
+            let outcome = minimize(objective, &start, &cfg.bfgs);
             if !outcome.value.is_finite() {
                 continue;
             }
             successful_starts += 1;
             optima.push(outcome.value);
 
-            let params = ExpParams::from_unconstrained(&outcome.x);
+            let theta = [outcome.x[0], outcome.x[1], outcome.x[2]];
+            let params = ExpParams::from_unconstrained(&theta);
             match &best {
                 Some((b, _)) if b.value <= outcome.value => {}
                 _ => best = Some((outcome, params)),
